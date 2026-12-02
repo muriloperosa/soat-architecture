@@ -136,14 +136,152 @@ O Gateway encaminha a resposta; não emite o token. A Lambda de CPF não partici
 
 ### Contrato de confiança dos tokens
 
-A base aprovada para o rascunho acompanha o planejamento: JWT HS256 com contrato compatível entre os emissores e o authorizer, usando o mesmo segredo **dentro de cada ambiente**. Homologação e produção devem usar segredos distintos, conforme T10.
+A base aprovada nesta discussão para o rascunho acompanha o planejamento: JWT HS256 com contrato compatível entre os emissores e o authorizer, usando o mesmo segredo **dentro de cada ambiente**. Homologação e produção devem usar segredos distintos, conforme T10.
 
-- `sub` identifica o usuário; `tipo` distingue cliente de funcionário. O par evita confundir IDs iguais nas tabelas de clientes e usuários.
-- `papel` representa o papel conforme o contrato; as permissões continuam sendo aplicadas pela API.
+- `sub` identifica o usuário com um identificador composto por categoria e ID: `cliente:<id>` ou `funcionario:<id>`. Assim, IDs iguais nas tabelas de clientes e usuários continuam distintos.
+- `tipo` distingue a categoria da identidade: `cliente` ou `interno`, seguindo os valores atuais da aplicação.
+- `papel` segue o modelo atual da aplicação: clientes usam `CLIENTE`; funcionários usam `MECANICO`, `ATENDENTE` ou `ADMINISTRADOR`, conforme o cadastro.
 - `jti`, `iat` e `exp` identificam o token e seu período de validade.
-- A Lambda emite tokens de cliente; a aplicação emite tokens de funcionários; o authorizer valida ambos.
+- A Lambda emite tokens de cliente; a aplicação emite tokens de funcionários; o authorizer valida ambos. A API ainda valida o token e aplica autorização por tipo, papel e propriedade da OS.
 
-TTL, rotação do segredo, valor de `papel` para clientes, refresh/logout da Lambda e cache do authorizer ainda serão detalhados. A validação deverá respeitar o algoritmo acordado no contrato. Compartilhar um segredo HS256 cria uma fronteira de confiança comum: quem possui esse segredo também tem capacidade criptográfica de assinar tokens, ainda que sua função prevista seja apenas validá-los.
+Exemplos conceituais:
+
+```text
+Cliente:     sub=cliente:42,     tipo=cliente, papel=CLIENTE
+Funcionário: sub=funcionario:42, tipo=interno, papel=MECANICO
+```
+
+TTL e rotação do segredo ainda serão detalhados. A validação deverá respeitar o algoritmo acordado no contrato. Compartilhar um segredo HS256 cria uma fronteira de confiança comum: quem possui esse segredo também tem capacidade criptográfica de assinar tokens, ainda que sua função prevista seja apenas validá-los.
+
+### Cache do Lambda authorizer
+
+**Decisão aprovada para a configuração inicial:** desativar o cache de autorização do API Gateway, usando TTL zero. Cada chamada protegida executa o Lambda authorizer e valida novamente o access token. Login, refresh e logout são rotas públicas e não passam pelo authorizer.
+
+Essa escolha facilita entender e depurar a integração inicial, porque o Gateway não reutiliza a decisão de autorização de uma chamada anterior. A contrapartida é uma invocação adicional do authorizer por chamada protegida, com potencial aumento de latência e volume de invocações. Esses efeitos poderão ser medidos depois, usando a telemetria prevista no projeto.
+
+Cache desativado não substitui as verificações da aplicação: a API continua validando assinatura e expiração, consultando o estado ativo da identidade e aplicando papel e regras de propriedade da OS. Também não torna automaticamente inválido todo access token emitido antes de logout ou inativação. A validação criptográfica no authorizer pode aceitar um JWT ainda válido; a rejeição imediata depende das verificações de revogação e status ativo feitas pela aplicação. O refresh token revogado, por sua vez, não pode ser usado para renovar a sessão.
+
+Após validar o fluxo ponta a ponta, o grupo pode reconsiderar um TTL maior com base na latência e no volume observados. Se algum cache for habilitado futuramente, a decisão deve considerar que uma autorização pode continuar válida até o TTL expirar e garantir que o cache diferencie corretamente cada token. A alteração deverá ser validada com tokens inválidos, expirados, renovados, revogados e com clientes inativados.
+
+### Refresh token de cliente seguindo o fluxo atual
+
+**Alinhado para o rascunho:** oferecer refresh token também ao cliente e seguir o ciclo que a aplicação já usa para funcionários. A Lambda e a aplicação devem reutilizar a tabela `refresh_tokens` do MySQL. Não será criada uma tabela paralela para tokens de cliente.
+
+#### Contrato HTTP proposto
+
+As rotas de cliente ficam sob `/auth`, servidas pelo API Gateway. Login, refresh e logout são públicas no sentido de não exigirem um access token válido: o login ainda valida CPF e senha, enquanto refresh e logout exigem o refresh token no corpo. Os nomes de rotas e o formato do par de tokens seguem o padrão existente da API.
+
+| Operação | Rota | Corpo | Sucesso |
+| --- | --- | --- | --- |
+| Login | `POST /auth/cpf` | `{"cpf":"...","senha":"..."}` | `200` com par de tokens |
+| Renovação | `POST /auth/refresh` | `{"refresh_token":"..."}` | `200` com novo par de tokens |
+| Logout | `POST /auth/logout` | `{"refresh_token":"..."}` | `204` sem corpo; operação idempotente |
+
+Formato de resposta para login e renovação:
+
+```json
+{
+  "access_token": "<jwt>",
+  "refresh_token": "<token-aleatorio-opaco>",
+  "access_token_expires_in": 900,
+  "refresh_token_expires_in": 604800
+}
+```
+
+Os tempos acima ilustram o formato em segundos; os TTLs efetivos são configuráveis e ainda serão fechados no C01. A resposta de login de cliente não precisa do campo `requer_alterar_senha` se essa regra não fizer parte do fluxo da Lambda. CPF inválido ou credenciais não aceitas são recusados; corpo malformado retorna erro de validação. Para refresh inválido ou expirado, o padrão atual é `401`. Logout permanece idempotente: token desconhecido ou já revogado não causa erro, e a resposta de sucesso é `204`.
+
+O contrato final deve confirmar se o Gateway expõe esses caminhos sem prefixo (`/auth/...`) e encaminha-os à Lambda, enquanto as rotas de funcionários permanecem em `/v1/auth/...` encaminhadas à aplicação.
+
+#### Por que o schema atual atende
+
+A migration `000012_create_refresh_tokens` já prevê uma referência polimórfica ao dono do token:
+
+- `usuario_id` recebe o ID de `usuarios` quando `tipo=interno` ou o ID de `clientes` quando `tipo=cliente`.
+- `tipo` diferencia os dois espaços de IDs. Não há foreign key para `usuarios` nem para `clientes`, porque a coluna pode apontar para qualquer uma das tabelas.
+- `papel` registra `MECANICO`, `ATENDENTE`, `ADMINISTRADOR` ou `CLIENTE`.
+- `token_hash` guarda o SHA-256 do refresh token, nunca o token bruto; tem índice único.
+- `access_token_jti` liga o refresh token ao access token emitido no mesmo par e permite rejeitar access tokens revogados.
+- `expira_em` e `revogado_em` controlam validade e revogação.
+
+Portanto, a estrutura já comporta tokens das duas categorias. O trabalho é integrar a Lambda ao banco e adaptar os casos de uso e repositórios para o fluxo da Lambda, mantendo o mesmo contrato e as mesmas regras de rotação.
+
+#### Fluxo de login
+
+```mermaid
+sequenceDiagram
+    actor C as Cliente
+    participant G as API Gateway
+    participant L as Lambda de autenticação
+    participant DB as RDS MySQL
+
+    C->>G: POST /auth/cpf (CPF e senha)
+    G->>L: Encaminhar login
+    L->>DB: Buscar cliente e hash da senha
+    DB-->>L: ID, status, papel e hash
+    L->>L: Validar CPF, status ativo e senha
+    L->>L: Emitir access JWT e refresh token aleatório
+    L->>DB: Salvar tipo=cliente, cliente_id em usuario_id, papel, hash do refresh, jti e expiração
+    DB-->>L: Registro persistido
+    L-->>G: Access token e refresh token
+    G-->>C: Par de tokens
+```
+
+O cliente recebe o refresh token bruto uma única vez. O banco armazena apenas seu hash, calculado como a aplicação faz hoje. Se o registro não puder ser salvo, a Lambda não deve entregar um par parcialmente persistido.
+
+#### Renovação e verificação de cliente ativo
+
+```mermaid
+sequenceDiagram
+    actor C as Cliente
+    participant G as API Gateway
+    participant L as Lambda de autenticação
+    participant DB as RDS MySQL
+
+    C->>G: POST /auth/refresh (refresh token)
+    G->>L: Encaminhar renovação
+    L->>L: Calcular SHA-256 do token recebido
+    L->>DB: Buscar registro por token_hash
+    DB-->>L: usuario_id, tipo, papel, expiração, revogação e jti
+    L->>L: Confirmar tipo=cliente, não expirado e não revogado
+    L->>DB: Consultar clientes.ativo pelo usuario_id
+    DB-->>L: Cliente ativo ou inativo/inexistente
+    alt Token inválido ou cliente inativo/inexistente
+        L-->>G: Recusar renovação
+        G-->>C: 401
+    else Token válido e cliente ativo
+        L->>DB: Revogar refresh antigo e access token associado
+        L->>L: Emitir novo access JWT e novo refresh token
+        L->>DB: Salvar hash e metadados do novo par
+        DB-->>L: Rotação persistida
+        L-->>G: Novo par de tokens
+        G-->>C: Novo par de tokens
+    end
+```
+
+O refresh recebido não exige um access token válido, pois sua função é renovar a sessão quando o access token expirou. A Lambda verifica o status atual do cliente usando `tipo=cliente` e o ID guardado em `usuario_id`. Cliente inativo ou removido não recebe tokens novos.
+
+#### Rotação atômica e chamadas concorrentes
+
+A rotação deve ocorrer em uma única transação: bloquear ou consumir condicionalmente o registro antigo, verificar que ainda está ativo, revogá-lo e salvar o novo registro. Se duas requisições tentarem renovar o mesmo token simultaneamente, somente uma pode vencer; a outra deve ser recusada. Se qualquer etapa falhar, a operação deve sofrer rollback para não deixar o cliente sem uma sessão coerente nem aceitar o mesmo refresh token duas vezes.
+
+**Comportamento atual conferido no código:** o caso de uso compartilhado da aplicação busca o refresh token, revoga o registro antigo e então salva o novo par. Essas etapas não estão dentro de uma transação e não há consumo condicional do registro. Portanto, a implementação atual não garante rotação atômica nem protege sozinha contra duas renovações concorrentes.
+
+**Requisito para a Lambda:** implementar a rotação com consumo condicional/lock e persistência do novo registro dentro de uma única transação. Se duas chamadas tentarem usar o mesmo refresh token, só uma vence; a outra recebe `401`. Se a gravação do novo par falhar, a transação faz rollback e o estado anterior permanece válido. Essa garantia deve ser implementada e testada também se a aplicação continuar usando o caso de uso atual; não presumir que já existe só porque a Lambda reutiliza a tabela.
+
+#### Logout
+
+`POST /auth/logout` recebe o refresh token e revoga o registro correspondente. Como a tabela liga cada refresh token ao `access_token_jti`, a API pode rejeitar o access token associado antes de sua expiração, como no fluxo atual, desde que consulte a lista/registros de revogação. O endpoint de logout aceita a sessão identificada pelo refresh token mesmo se o access token já expirou. Tokens desconhecidos ou já revogados resultam em sucesso idempotente (`204`), conforme o contrato atual.
+
+#### Responsabilidades e limites
+
+| Componente | Responsabilidade no fluxo |
+| --- | --- |
+| Lambda de autenticação | Validar credenciais, emitir e rotacionar tokens de cliente, verificar status ativo e revogar no logout. |
+| Tabela `refresh_tokens` | Guardar hash e estado do refresh token, tipo, ID, papel, expiração, revogação e `jti` pareado. |
+| Authorizer | Validar access JWT nas chamadas protegidas; não emite nem renova tokens e não consulta o banco. |
+| API no EKS | Validar novamente o access JWT, verificar status/sessão conforme contrato e aplicar permissões e propriedade da OS. |
+
+O acesso da Lambda ao RDS e as permissões mínimas de banco ainda serão detalhados em T07/T16/T19. A ausência de foreign key polimórfica exige que o código valide `tipo` e consulte a tabela de identidade correta; ela não significa que um ID possa ser aceito sem validação.
 
 ### Sequência: chamada protegida de um cliente
 
@@ -531,7 +669,8 @@ Conforme alinhado na discussão, essas verificações no Learner Lab ficam para 
 | Tema | Onde será aprofundado |
 | --- | --- |
 | Aprovação pelo grupo da proposta CPF e senha ou escolha de somente CPF | T09, T19 e C01 |
-| Detalhes do contrato JWT, cache, refresh/logout, mapa de rotas e códigos de erro; divisão de validação já aprovada nesta discussão | C01, T19, T20, T21 e T26 |
+| Detalhes restantes do contrato JWT, mapa completo de rotas e códigos de erro; formato de `sub`, `tipo` e `papel` e cache inicial desativado já alinhados nesta discussão | C01, T19, T20, T21 e T26 |
+| Implementação transacional da rotação de refresh token para Lambda e aplicação, e validação do status ativo por tipo | T19, T23 e T26 |
 | Integração Gateway → aplicação: proxy HTTP público ou VPC Link com NLB | Spike T07, T09 e T14 |
 | Acesso da Lambda em VPC a segredos e exportação de telemetria | T07 e T10 |
 | Contrato final de parâmetros, distribuição e rotação de segredos e responsáveis pelos demais segredos; responsabilidade pelo JWT e pelas credenciais do banco já alinhada | C01 e T10 |
@@ -564,3 +703,7 @@ Conforme alinhado na discussão, essas verificações no Learner Lab ficam para 
 - **30/11/2026:** documentados os diagramas de componentes, login do cliente, login do funcionário, chamada protegida do cliente e abertura de OS pelo funcionário. Aprovação coletiva, kickoff e PR permanecem pendentes.
 - **30/11/2026:** incluídos os desenhos de proxy público e VPC Link com balanceador interno para discussão com o grupo. A escolha depende do T07 e permanece aberta.
 - **30/11/2026:** alinhada a divisão SSM para configurações/referências e Secrets Manager para valores secretos. A plataforma (`oficina-infra-k8s`) gerencia o JWT compartilhado por ambiente e `oficina-infra-db` gerencia as credenciais de banco. Documentados produtores, consumidores e fluxos de configuração. A validação no Learner Lab foi adiada para uma etapa posterior.
+- **02/12/2026:** aprovado para o rascunho o contrato de identidade JWT: `sub` como `cliente:<id>` ou `funcionario:<id>`, `tipo` como `cliente` ou `interno` e `papel` conforme os valores atuais da aplicação. O contrato completo ainda será consolidado no C01 e na RFC de autenticação.
+- **02/12/2026:** alinhado oferecer refresh token a clientes seguindo o ciclo atual da aplicação e reutilizar `refresh_tokens`; a Lambda consulta o status do cliente pelo `tipo` e ID, e a rotação deve ser atômica.
+- **02/12/2026:** documentados os endpoints e payloads de login, refresh e logout do cliente. Registrada a diferença entre a rotação atual da aplicação, que ainda não é atômica, e a garantia transacional exigida para a implementação da Lambda.
+- **02/12/2026:** aprovado desativar inicialmente o cache do Lambda authorizer (TTL zero); cada chamada protegida valida o token novamente no Gateway, e a API mantém suas próprias verificações.
