@@ -379,6 +379,7 @@ Um hook de `pre-push` local, instalado via `make hooks-install`, roda mocks, lin
 - [Guia de desenvolvimento](docs/DEVELOPMENT_GUIDE.md): pacote completo das informações necessárias para o desenvolvimento do projeto, serve como guia para os desenvolvedores
 - [Arquitetura](docs/ARQUITETURA.md): convenções internas de camadas, mapeamento e injeção de dependência
 - [ADRs](docs/adr/): decisões estruturais registradas e justificadas
+- [Contratos entre frentes](docs/CONTRATOS.md): JWT, rotas, parâmetros, correlação e eventos que os repositórios da Fase 3 compartilham
 - [Modelo de domínio](docs/DOMAIN_MODEL.md): agregados, entidades e Value Objects
 - [Banco de dados](docs/database/DATABASE.md): modelo relacional e diagrama
 - [Segurança](docs/SECURITY.md): ferramentas de SCA, SAST e DAST usadas e a justificativa de cada uma
